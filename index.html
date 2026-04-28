@@ -1,0 +1,837 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Gravity Flip Platformer</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #0a0a1a;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      overflow: hidden;
+    }
+
+    #gameWrapper {
+      position: relative;
+      border: 2px solid #1a1a3a;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow:
+        0 0 40px rgba(100, 100, 255, 0.15),
+        0 0 80px rgba(100, 100, 255, 0.05);
+    }
+
+    canvas {
+      display: block;
+      background: #0d0d22;
+    }
+  </style>
+</head>
+<body>
+  <div id="gameWrapper">
+    <canvas id="game" width="960" height="540"></canvas>
+  </div>
+
+  <script>
+// ============================================================
+// GRAVITY FLIP PLATFORMER
+// A minimalist 2D platformer where you flip gravity to survive
+// ============================================================
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width;
+const H = canvas.height;
+
+// -----------------------------------------------
+// INPUT HANDLING
+// -----------------------------------------------
+const keys = {};
+const justPressed = {};
+
+window.addEventListener('keydown', e => {
+  if (!keys[e.code]) justPressed[e.code] = true;
+  keys[e.code] = true;
+  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
+    e.preventDefault();
+  }
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+function wasJustPressed(code) {
+  if (justPressed[code]) { justPressed[code] = false; return true; }
+  return false;
+}
+
+// -----------------------------------------------
+// COLORS & THEME
+// -----------------------------------------------
+const COLORS = {
+  bg:          '#0d0d22',
+  bgGrid:      '#13133a',
+  player:      '#00e5ff',
+  playerGlow:  'rgba(0, 229, 255, 0.3)',
+  playerTrail: 'rgba(0, 229, 255, 0.08)',
+  platform:    '#1e3a5f',
+  platformTop: '#2a5a8f',
+  spike:       '#ff3060',
+  spikeGlow:   'rgba(255, 48, 96, 0.35)',
+  goal:        '#39ff14',
+  goalGlow:    'rgba(57, 255, 20, 0.25)',
+  text:        '#e0e0ff',
+  textDim:     '#6070a0',
+  flipUp:      '#ff9500',
+  flipDown:    '#00c2ff',
+  particle:    ['#00e5ff', '#ff3060', '#39ff14', '#ff9500', '#bf6dff'],
+};
+
+// -----------------------------------------------
+// PARTICLE SYSTEM (visual juice)
+// -----------------------------------------------
+class Particle {
+  constructor(x, y, color, vx, vy, life, size) {
+    this.x = x; this.y = y;
+    this.color = color;
+    this.vx = vx; this.vy = vy;
+    this.life = life; this.maxLife = life;
+    this.size = size;
+  }
+  update(dt) {
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    this.life -= dt;
+  }
+  draw(ctx) {
+    const alpha = Math.max(0, this.life / this.maxLife);
+    ctx.globalAlpha = alpha * 0.8;
+    ctx.fillStyle = this.color;
+    ctx.fillRect(this.x - this.size / 2, this.y - this.size / 2, this.size, this.size);
+    ctx.globalAlpha = 1;
+  }
+}
+
+const particles = [];
+
+function spawnParticles(x, y, count, color, spread, speed, life, size) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const s = (Math.random() * 0.5 + 0.5) * speed;
+    particles.push(new Particle(
+      x + (Math.random() - 0.5) * spread,
+      y + (Math.random() - 0.5) * spread,
+      color || COLORS.particle[Math.floor(Math.random() * COLORS.particle.length)],
+      Math.cos(angle) * s,
+      Math.sin(angle) * s,
+      life || (0.3 + Math.random() * 0.5),
+      size || (2 + Math.random() * 3)
+    ));
+  }
+}
+
+// -----------------------------------------------
+// CAMERA (smooth follow with level bounds)
+// -----------------------------------------------
+const camera = { x: 0, y: 0, shake: 0 };
+
+function updateCamera(player, levelWidth, dt) {
+  const targetX = player.x - W / 2 + player.w / 2;
+  const targetY = 0; // vertical is fixed
+  camera.x += (targetX - camera.x) * 6 * dt;
+  camera.x = Math.max(0, Math.min(camera.x, levelWidth - W));
+  camera.y = targetY;
+
+  if (camera.shake > 0) {
+    camera.shake -= dt * 4;
+    if (camera.shake < 0) camera.shake = 0;
+  }
+}
+
+function getCameraOffset() {
+  const shakeX = camera.shake * (Math.random() - 0.5) * 8;
+  const shakeY = camera.shake * (Math.random() - 0.5) * 8;
+  return { x: -camera.x + shakeX, y: -camera.y + shakeY };
+}
+
+// -----------------------------------------------
+// LEVEL DEFINITIONS
+// Each level has: platforms, spikes, goal, playerStart
+// Platforms: { x, y, w, h }
+// Spikes:    { x, y, w, h, dir } dir: 'up' or 'down'
+// Goal:      { x, y, w, h }
+// -----------------------------------------------
+
+function createLevels() {
+  const FLOOR_Y = H - 30;
+  const CEIL_Y = 0;
+  const PH = 30; // platform height
+
+  return [
+    // --- LEVEL 1: Introduction ---
+    {
+      name: 'LEVEL 1 — First Steps',
+      playerStart: { x: 60, y: FLOOR_Y - 36 },
+      platforms: [
+        // Floor
+        { x: 0, y: FLOOR_Y, w: 600, h: PH },
+        { x: 700, y: FLOOR_Y, w: 400, h: PH },
+        { x: 1200, y: FLOOR_Y, w: 500, h: PH },
+        { x: 1800, y: FLOOR_Y, w: 600, h: PH },
+        // Ceiling
+        { x: 0, y: CEIL_Y, w: 600, h: PH },
+        { x: 700, y: CEIL_Y, w: 400, h: PH },
+        { x: 1200, y: CEIL_Y, w: 500, h: PH },
+        { x: 1800, y: CEIL_Y, w: 600, h: PH },
+        // Mid-air platforms
+        { x: 350, y: H - 140, w: 120, h: 16 },
+        { x: 850, y: 140, w: 140, h: 16 },
+        { x: 1100, y: H / 2, w: 100, h: 16 },
+        { x: 1500, y: 160, w: 150, h: 16 },
+      ],
+      spikes: [
+        // Floor gap danger
+        { x: 610, y: FLOOR_Y - 20, w: 80, h: 20, dir: 'up' },
+        // Ceiling spikes force gravity flip
+        { x: 900, y: CEIL_Y + PH, w: 100, h: 20, dir: 'down' },
+        // Floor spikes
+        { x: 1400, y: FLOOR_Y - 20, w: 60, h: 20, dir: 'up' },
+        { x: 1600, y: FLOOR_Y - 20, w: 80, h: 20, dir: 'up' },
+        // Ceiling spikes
+        { x: 1900, y: CEIL_Y + PH, w: 60, h: 20, dir: 'down' },
+      ],
+      goal: { x: 2300, y: FLOOR_Y - 60, w: 30, h: 60 },
+      width: 2400,
+    },
+
+    // --- LEVEL 2: The Gauntlet ---
+    {
+      name: 'LEVEL 2 — The Gauntlet',
+      playerStart: { x: 60, y: FLOOR_Y - 36 },
+      platforms: [
+        // Floor segments (with gaps)
+        { x: 0, y: FLOOR_Y, w: 400, h: PH },
+        { x: 500, y: FLOOR_Y, w: 200, h: PH },
+        { x: 850, y: FLOOR_Y, w: 300, h: PH },
+        { x: 1350, y: FLOOR_Y, w: 200, h: PH },
+        { x: 1700, y: FLOOR_Y, w: 250, h: PH },
+        { x: 2100, y: FLOOR_Y, w: 300, h: PH },
+        { x: 2600, y: FLOOR_Y, w: 400, h: PH },
+        // Ceiling segments
+        { x: 0, y: CEIL_Y, w: 400, h: PH },
+        { x: 500, y: CEIL_Y, w: 200, h: PH },
+        { x: 850, y: CEIL_Y, w: 300, h: PH },
+        { x: 1350, y: CEIL_Y, w: 200, h: PH },
+        { x: 1700, y: CEIL_Y, w: 250, h: PH },
+        { x: 2100, y: CEIL_Y, w: 300, h: PH },
+        { x: 2600, y: CEIL_Y, w: 400, h: PH },
+        // Floating platforms
+        { x: 200, y: H / 2 - 8, w: 100, h: 16 },
+        { x: 600, y: H / 2 + 60, w: 80, h: 16 },
+        { x: 750, y: 140, w: 100, h: 16 },
+        { x: 1100, y: H / 2 - 40, w: 80, h: 16 },
+        { x: 1250, y: H - 160, w: 100, h: 16 },
+        { x: 1550, y: 100, w: 100, h: 16 },
+        { x: 1900, y: H / 2, w: 100, h: 16 },
+        { x: 2050, y: H - 120, w: 80, h: 16 },
+        { x: 2400, y: 120, w: 120, h: 16 },
+        { x: 2500, y: H / 2 + 40, w: 100, h: 16 },
+      ],
+      spikes: [
+        // Bottom spikes
+        { x: 300, y: FLOOR_Y - 20, w: 80, h: 20, dir: 'up' },
+        { x: 550, y: FLOOR_Y - 20, w: 60, h: 20, dir: 'up' },
+        { x: 900, y: FLOOR_Y - 20, w: 100, h: 20, dir: 'up' },
+        { x: 1400, y: FLOOR_Y - 20, w: 60, h: 20, dir: 'up' },
+        { x: 1750, y: FLOOR_Y - 20, w: 80, h: 20, dir: 'up' },
+        { x: 2150, y: FLOOR_Y - 20, w: 100, h: 20, dir: 'up' },
+        // Top spikes
+        { x: 300, y: CEIL_Y + PH, w: 80, h: 20, dir: 'down' },
+        { x: 600, y: CEIL_Y + PH, w: 80, h: 20, dir: 'down' },
+        { x: 1000, y: CEIL_Y + PH, w: 60, h: 20, dir: 'down' },
+        { x: 1400, y: CEIL_Y + PH, w: 80, h: 20, dir: 'down' },
+        { x: 1800, y: CEIL_Y + PH, w: 60, h: 20, dir: 'down' },
+        { x: 2200, y: CEIL_Y + PH, w: 80, h: 20, dir: 'down' },
+        // Mid obstacle
+        { x: 1200, y: H / 2 - 10, w: 50, h: 20, dir: 'up' },
+        { x: 2000, y: H / 2 - 10, w: 50, h: 20, dir: 'down' },
+      ],
+      goal: { x: 2900, y: FLOOR_Y - 60, w: 30, h: 60 },
+      width: 3000,
+    },
+  ];
+}
+
+// -----------------------------------------------
+// PLAYER
+// -----------------------------------------------
+function createPlayer(x, y) {
+  return {
+    x, y,
+    w: 22, h: 32,
+    vx: 0, vy: 0,
+    gravityDir: 1,     // 1 = normal (down), -1 = flipped (up)
+    grounded: false,
+    alive: true,
+    flipCooldown: 0,
+    flipEffect: 0,     // visual flash timer
+    trail: [],         // position trail for visual effect
+  };
+}
+
+// -----------------------------------------------
+// PHYSICS CONSTANTS
+// -----------------------------------------------
+const GRAVITY     = 1400;
+const MOVE_SPEED  = 260;
+const JUMP_VEL    = 420;
+const MAX_FALL    = 700;
+const FRICTION    = 0.82;
+
+// -----------------------------------------------
+// COLLISION HELPERS
+// -----------------------------------------------
+function rectsOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x &&
+         a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+// Resolve player vs platform collision based on gravity direction
+function resolveCollisions(player, platforms) {
+  player.grounded = false;
+
+  for (const p of platforms) {
+    if (!rectsOverlap(player, p)) continue;
+
+    // Compute overlap from each direction
+    const overlapLeft   = (player.x + player.w) - p.x;
+    const overlapRight  = (p.x + p.w) - player.x;
+    const overlapTop    = (player.y + player.h) - p.y;
+    const overlapBottom = (p.y + p.h) - player.y;
+
+    const minOverlapX = Math.min(overlapLeft, overlapRight);
+    const minOverlapY = Math.min(overlapTop, overlapBottom);
+
+    if (minOverlapX < minOverlapY) {
+      // Horizontal resolution
+      if (overlapLeft < overlapRight) {
+        player.x = p.x - player.w;
+      } else {
+        player.x = p.x + p.w;
+      }
+      player.vx = 0;
+    } else {
+      // Vertical resolution
+      if (overlapTop < overlapBottom) {
+        // Player's bottom hit platform's top
+        player.y = p.y - player.h;
+        if (player.gravityDir === 1) {
+          player.grounded = true;
+        }
+        if (player.vy > 0) player.vy = 0;
+      } else {
+        // Player's top hit platform's bottom
+        player.y = p.y + p.h;
+        if (player.gravityDir === -1) {
+          player.grounded = true;
+        }
+        if (player.vy < 0) player.vy = 0;
+      }
+    }
+  }
+}
+
+// -----------------------------------------------
+// GAME STATE
+// -----------------------------------------------
+const levels = createLevels();
+let currentLevel = 0;
+let player = null;
+let state = 'playing'; // 'playing', 'dead', 'win', 'allClear'
+let stateTimer = 0;
+let deathCount = 0;
+let flipCount = 0;
+
+function loadLevel(index) {
+  const lvl = levels[index];
+  player = createPlayer(lvl.playerStart.x, lvl.playerStart.y);
+  camera.x = 0;
+  camera.shake = 0;
+  state = 'playing';
+  stateTimer = 0;
+  particles.length = 0;
+}
+
+loadLevel(0);
+
+// -----------------------------------------------
+// UPDATE
+// -----------------------------------------------
+function update(dt) {
+  // Cap dt to avoid physics explosions on tab switch
+  if (dt > 0.05) dt = 0.05;
+
+  // Update particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    particles[i].update(dt);
+    if (particles[i].life <= 0) particles.splice(i, 1);
+  }
+
+  // Handle non-playing states
+  if (state === 'dead') {
+    stateTimer += dt;
+    if (stateTimer > 1.5 || wasJustPressed('Space') || wasJustPressed('KeyR')) {
+      loadLevel(currentLevel);
+    }
+    return;
+  }
+
+  if (state === 'win') {
+    stateTimer += dt;
+    if (stateTimer > 2 || wasJustPressed('Space')) {
+      currentLevel++;
+      if (currentLevel >= levels.length) {
+        state = 'allClear';
+        stateTimer = 0;
+      } else {
+        loadLevel(currentLevel);
+      }
+    }
+    return;
+  }
+
+  if (state === 'allClear') {
+    stateTimer += dt;
+    if (wasJustPressed('Space') || wasJustPressed('KeyR')) {
+      currentLevel = 0;
+      deathCount = 0;
+      flipCount = 0;
+      loadLevel(0);
+    }
+    return;
+  }
+
+  const lvl = levels[currentLevel];
+
+  // --- Player Input ---
+  // Horizontal movement
+  if (keys['ArrowLeft'] || keys['KeyA']) {
+    player.vx = -MOVE_SPEED;
+  } else if (keys['ArrowRight'] || keys['KeyD']) {
+    player.vx = MOVE_SPEED;
+  } else {
+    player.vx *= FRICTION;
+    if (Math.abs(player.vx) < 5) player.vx = 0;
+  }
+
+  // Jump (when grounded)
+  if ((wasJustPressed('ArrowUp') || wasJustPressed('KeyW')) && player.grounded) {
+    player.vy = -JUMP_VEL * player.gravityDir;
+    player.grounded = false;
+    spawnParticles(player.x + player.w / 2, player.y + (player.gravityDir === 1 ? player.h : 0),
+      6, COLORS.player, 10, 100, 0.3, 3);
+  }
+
+  // Gravity flip
+  if (wasJustPressed('Space') && player.flipCooldown <= 0) {
+    player.gravityDir *= -1;
+    player.flipCooldown = 0.25;
+    player.flipEffect = 0.4;
+    flipCount++;
+    // Preserve some momentum but give a small push in new gravity dir
+    player.vy += 150 * player.gravityDir;
+    // Spawn flip particles
+    spawnParticles(player.x + player.w / 2, player.y + player.h / 2,
+      15, player.gravityDir === 1 ? COLORS.flipDown : COLORS.flipUp,
+      20, 200, 0.5, 4);
+    camera.shake = 0.3;
+  }
+
+  player.flipCooldown -= dt;
+  player.flipEffect -= dt;
+  if (player.flipEffect < 0) player.flipEffect = 0;
+
+  // --- Physics ---
+  // Apply gravity
+  player.vy += GRAVITY * player.gravityDir * dt;
+
+  // Clamp fall speed
+  if (player.gravityDir === 1 && player.vy > MAX_FALL) player.vy = MAX_FALL;
+  if (player.gravityDir === -1 && player.vy < -MAX_FALL) player.vy = -MAX_FALL;
+
+  // Move
+  player.x += player.vx * dt;
+  player.y += player.vy * dt;
+
+  // Level bounds (horizontal)
+  if (player.x < 0) { player.x = 0; player.vx = 0; }
+  if (player.x + player.w > lvl.width) { player.x = lvl.width - player.w; player.vx = 0; }
+
+  // Fall out of world = death
+  if (player.y > H + 100 || player.y + player.h < -100) {
+    killPlayer();
+    return;
+  }
+
+  // --- Collision ---
+  resolveCollisions(player, lvl.platforms);
+
+  // Spike collision
+  for (const spike of lvl.spikes) {
+    // Use a slightly smaller hitbox for fairness
+    const spikeHitbox = {
+      x: spike.x + 4, y: spike.y + 4,
+      w: spike.w - 8, h: spike.h - 8,
+    };
+    if (rectsOverlap(player, spikeHitbox)) {
+      killPlayer();
+      return;
+    }
+  }
+
+  // Goal collision
+  if (rectsOverlap(player, lvl.goal)) {
+    state = 'win';
+    stateTimer = 0;
+    spawnParticles(lvl.goal.x + lvl.goal.w / 2, lvl.goal.y + lvl.goal.h / 2,
+      30, COLORS.goal, 30, 250, 0.8, 5);
+  }
+
+  // Player trail
+  player.trail.push({ x: player.x, y: player.y, t: 0.3 });
+  if (player.trail.length > 12) player.trail.shift();
+
+  // Camera
+  updateCamera(player, lvl.width, dt);
+}
+
+function killPlayer() {
+  player.alive = false;
+  state = 'dead';
+  stateTimer = 0;
+  deathCount++;
+  camera.shake = 0.6;
+  spawnParticles(player.x + player.w / 2, player.y + player.h / 2,
+    25, COLORS.spike, 15, 300, 0.6, 4);
+}
+
+// -----------------------------------------------
+// DRAWING
+// -----------------------------------------------
+
+// Draw subtle background grid
+function drawBackground(ox) {
+  ctx.fillStyle = COLORS.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.strokeStyle = COLORS.bgGrid;
+  ctx.lineWidth = 0.5;
+  const gridSize = 40;
+  const startX = -(ox % gridSize);
+  for (let x = startX; x < W; x += gridSize) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = 0; y < H; y += gridSize) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+}
+
+// Draw platforms
+function drawPlatforms(platforms, ox, oy) {
+  for (const p of platforms) {
+    const px = p.x + ox;
+    const py = p.y + oy;
+    if (px + p.w < -10 || px > W + 10) continue; // off-screen cull
+
+    // Platform body
+    ctx.fillStyle = COLORS.platform;
+    ctx.fillRect(px, py, p.w, p.h);
+
+    // Top edge highlight
+    ctx.fillStyle = COLORS.platformTop;
+    ctx.fillRect(px, py, p.w, 3);
+
+    // Bottom subtle shadow line
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.fillRect(px, py + p.h - 2, p.w, 2);
+  }
+}
+
+// Draw spike triangles
+function drawSpikes(spikes, ox, oy) {
+  for (const s of spikes) {
+    const sx = s.x + ox;
+    const sy = s.y + oy;
+    if (sx + s.w < -10 || sx > W + 10) continue;
+
+    // Glow
+    ctx.fillStyle = COLORS.spikeGlow;
+    ctx.fillRect(sx - 3, sy - 3, s.w + 6, s.h + 6);
+
+    // Draw spike triangles
+    const count = Math.floor(s.w / 16);
+    const tw = s.w / count;
+    ctx.fillStyle = COLORS.spike;
+    for (let i = 0; i < count; i++) {
+      ctx.beginPath();
+      if (s.dir === 'up') {
+        ctx.moveTo(sx + i * tw, sy + s.h);
+        ctx.lineTo(sx + i * tw + tw / 2, sy);
+        ctx.lineTo(sx + (i + 1) * tw, sy + s.h);
+      } else {
+        ctx.moveTo(sx + i * tw, sy);
+        ctx.lineTo(sx + i * tw + tw / 2, sy + s.h);
+        ctx.lineTo(sx + (i + 1) * tw, sy);
+      }
+      ctx.fill();
+    }
+  }
+}
+
+// Draw the goal zone
+function drawGoal(goal, ox, oy, time) {
+  const gx = goal.x + ox;
+  const gy = goal.y + oy;
+
+  // Pulsing glow
+  const pulse = 0.5 + Math.sin(time * 4) * 0.3;
+  ctx.fillStyle = COLORS.goalGlow;
+  ctx.globalAlpha = pulse;
+  ctx.fillRect(gx - 6, gy - 6, goal.w + 12, goal.h + 12);
+  ctx.globalAlpha = 1;
+
+  // Goal bar
+  ctx.fillStyle = COLORS.goal;
+  ctx.fillRect(gx, gy, goal.w, goal.h);
+
+  // Checkered flag pattern
+  const sq = 8;
+  ctx.fillStyle = '#1a5a0a';
+  for (let row = 0; row < Math.ceil(goal.h / sq); row++) {
+    for (let col = 0; col < Math.ceil(goal.w / sq); col++) {
+      if ((row + col) % 2 === 0) {
+        ctx.fillRect(gx + col * sq, gy + row * sq,
+          Math.min(sq, goal.w - col * sq), Math.min(sq, goal.h - row * sq));
+      }
+    }
+  }
+}
+
+// Draw the player
+function drawPlayer(player, ox, oy) {
+  if (!player.alive && state === 'dead') return;
+
+  const px = player.x + ox;
+  const py = player.y + oy;
+
+  // Trail
+  for (let i = 0; i < player.trail.length; i++) {
+    const t = player.trail[i];
+    const alpha = (i / player.trail.length) * 0.15;
+    ctx.fillStyle = COLORS.playerTrail;
+    ctx.globalAlpha = alpha;
+    ctx.fillRect(t.x + ox + 2, t.y + oy + 2, player.w - 4, player.h - 4);
+  }
+  ctx.globalAlpha = 1;
+
+  // Glow
+  ctx.fillStyle = COLORS.playerGlow;
+  ctx.fillRect(px - 4, py - 4, player.w + 8, player.h + 8);
+
+  // Flip flash effect
+  if (player.flipEffect > 0) {
+    const flashAlpha = player.flipEffect * 1.5;
+    ctx.fillStyle = player.gravityDir === 1 ? COLORS.flipDown : COLORS.flipUp;
+    ctx.globalAlpha = Math.min(flashAlpha, 0.6);
+    ctx.fillRect(px - 8, py - 8, player.w + 16, player.h + 16);
+    ctx.globalAlpha = 1;
+  }
+
+  // Body
+  ctx.fillStyle = COLORS.player;
+  ctx.fillRect(px, py, player.w, player.h);
+
+  // Eyes — flip depending on gravity
+  const eyeY = player.gravityDir === 1 ? py + 8 : py + player.h - 14;
+  ctx.fillStyle = '#0d0d22';
+  ctx.fillRect(px + 5, eyeY, 4, 5);
+  ctx.fillRect(px + 13, eyeY, 4, 5);
+
+  // Gravity direction indicator (small arrow)
+  ctx.fillStyle = player.gravityDir === 1 ? COLORS.flipDown : COLORS.flipUp;
+  const arrowY = player.gravityDir === 1 ? py + player.h - 6 : py + 2;
+  ctx.beginPath();
+  if (player.gravityDir === 1) {
+    ctx.moveTo(px + player.w / 2 - 4, arrowY);
+    ctx.lineTo(px + player.w / 2, arrowY + 4);
+    ctx.lineTo(px + player.w / 2 + 4, arrowY);
+  } else {
+    ctx.moveTo(px + player.w / 2 - 4, arrowY + 4);
+    ctx.lineTo(px + player.w / 2, arrowY);
+    ctx.lineTo(px + player.w / 2 + 4, arrowY + 4);
+  }
+  ctx.fill();
+}
+
+// Draw gravity direction indicator line across screen
+function drawFlipLine(player, time) {
+  if (player.flipEffect > 0) {
+    const alpha = player.flipEffect;
+    ctx.strokeStyle = player.gravityDir === 1 ? COLORS.flipDown : COLORS.flipUp;
+    ctx.globalAlpha = alpha * 0.4;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 8]);
+    ctx.beginPath();
+    ctx.moveTo(0, H / 2);
+    ctx.lineTo(W, H / 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+  }
+}
+
+// Draw HUD
+function drawHUD(time) {
+  const lvl = levels[currentLevel];
+
+  // Level name
+  ctx.fillStyle = COLORS.textDim;
+  ctx.font = '13px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(lvl.name, 16, 24);
+
+  // Gravity indicator
+  const gLabel = player.gravityDir === 1 ? '▼ GRAVITY' : '▲ GRAVITY';
+  const gColor = player.gravityDir === 1 ? COLORS.flipDown : COLORS.flipUp;
+  ctx.fillStyle = gColor;
+  ctx.font = 'bold 13px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(gLabel, W - 16, 24);
+
+  // Stats
+  ctx.fillStyle = COLORS.textDim;
+  ctx.font = '12px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(`Deaths: ${deathCount}  |  Flips: ${flipCount}`, W - 16, 44);
+
+  // Controls hint (shown briefly)
+  if (time < 6) {
+    const alpha = time < 4 ? 0.6 : 0.6 * (1 - (time - 4) / 2);
+    ctx.globalAlpha = Math.max(0, alpha);
+    ctx.fillStyle = COLORS.text;
+    ctx.font = '12px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('← → Move   |   ↑ Jump   |   SPACE Flip Gravity', W / 2, H - 16);
+    ctx.globalAlpha = 1;
+  }
+}
+
+// Draw state overlays (death, win, all clear)
+function drawStateOverlay(time) {
+  if (state === 'dead') {
+    ctx.fillStyle = 'rgba(255, 20, 40, 0.15)';
+    ctx.fillRect(0, 0, W, H);
+
+    const alpha = Math.min(stateTimer * 2, 1);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = COLORS.spike;
+    ctx.font = 'bold 36px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('WASTED', W / 2, H / 2 - 10);
+    ctx.fillStyle = COLORS.text;
+    ctx.font = '16px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText('Press SPACE or R to retry', W / 2, H / 2 + 24);
+    ctx.globalAlpha = 1;
+  }
+
+  if (state === 'win') {
+    ctx.fillStyle = 'rgba(57, 255, 20, 0.08)';
+    ctx.fillRect(0, 0, W, H);
+
+    const alpha = Math.min(stateTimer * 2, 1);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = COLORS.goal;
+    ctx.font = 'bold 36px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('LEVEL CLEAR!', W / 2, H / 2 - 10);
+    ctx.fillStyle = COLORS.text;
+    ctx.font = '16px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText('Press SPACE to continue', W / 2, H / 2 + 24);
+    ctx.globalAlpha = 1;
+  }
+
+  if (state === 'allClear') {
+    // Spawn celebration particles
+    if (Math.random() < 0.3) {
+      spawnParticles(Math.random() * W, Math.random() * H, 2, null, 5, 80, 1, 4);
+    }
+
+    ctx.fillStyle = 'rgba(13, 13, 34, 0.85)';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = COLORS.goal;
+    ctx.font = 'bold 42px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('🎉 ALL LEVELS CLEAR!', W / 2, H / 2 - 40);
+
+    ctx.fillStyle = COLORS.text;
+    ctx.font = '18px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText(`Deaths: ${deathCount}   |   Flips: ${flipCount}`, W / 2, H / 2 + 10);
+
+    ctx.fillStyle = COLORS.textDim;
+    ctx.font = '14px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText('Press SPACE or R to play again', W / 2, H / 2 + 50);
+  }
+}
+
+// -----------------------------------------------
+// MAIN RENDER
+// -----------------------------------------------
+function draw(time) {
+  const { x: ox, y: oy } = getCameraOffset();
+
+  drawBackground(ox);
+
+  const lvl = levels[currentLevel];
+  drawPlatforms(lvl.platforms, ox, oy);
+  drawSpikes(lvl.spikes, ox, oy);
+  drawGoal(lvl.goal, ox, oy, time);
+  drawPlayer(player, ox, oy);
+  drawFlipLine(player, time);
+
+  // Draw particles
+  for (const p of particles) {
+    p.draw(ctx);
+  }
+
+  drawHUD(time);
+  drawStateOverlay(time);
+}
+
+// -----------------------------------------------
+// GAME LOOP
+// -----------------------------------------------
+let lastTime = 0;
+let totalTime = 0;
+
+function gameLoop(timestamp) {
+  const dt = (timestamp - lastTime) / 1000;
+  lastTime = timestamp;
+  totalTime += dt;
+
+  update(dt);
+  draw(totalTime);
+
+  requestAnimationFrame(gameLoop);
+}
+
+requestAnimationFrame(ts => {
+  lastTime = ts;
+  gameLoop(ts);
+});
+  </script>
+</body>
+</html>
